@@ -65,6 +65,20 @@ const MIGRATIONS: string[] = [
     details TEXT
   );
   `,
+
+  `
+  ALTER TABLE providers ADD COLUMN monthly_limit INTEGER CHECK (monthly_limit > 0);
+
+  -- No foreign key to clients on purpose: what a deleted client sent today
+  -- still counts against the provider's daily cap.
+  CREATE TABLE usage_daily (
+    day         TEXT NOT NULL,
+    client_id   INTEGER NOT NULL,
+    provider_id INTEGER NOT NULL REFERENCES providers (id) ON DELETE CASCADE,
+    deliveries  INTEGER NOT NULL CHECK (deliveries >= 0),
+    PRIMARY KEY (day, client_id, provider_id)
+  );
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

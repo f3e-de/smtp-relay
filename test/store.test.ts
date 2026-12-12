@@ -12,6 +12,7 @@ const brevo = {
   username: "login",
   secret: "supersecret",
   dailyLimit: 300,
+  monthlyLimit: null,
   domains: ["it25a.de", "*.it25a.de"],
 };
 
@@ -144,4 +145,105 @@ test("dataVersion changes when another connection writes", () => {
     server.close();
     cli.close();
   });
+});
+
+function setupQuota() {
+  const store = Store.open(":memory:");
+  store.addProvider({ ...brevo, dailyLimit: 10 });
+  store.addClient({ name: "a", secretHash: "h", senders: ["a@it25a.de"] });
+  store.addClient({ name: "b", secretHash: "h", senders: ["b@it25a.de"] });
+  store.updateClient("a", { reservations: [{ provider: "brevo", amount: 4 }] });
+  const snapshot = store.snapshot();
+  const idOf = (name: string): number => {
+    const found = snapshot.clients.find((client) => client.name === name);
+    assert.ok(found);
+    return found.id;
+  };
+  const providerId = snapshot.providers[0]?.id ?? 0;
+  const consume = (clientId: number, count: number, day = "2026-12-12") =>
+    store.tryConsume({
+      day,
+      clientId,
+      providerId,
+      count,
+      clientDailyLimit: null,
+      providerDailyLimit: 10,
+      providerMonthlyLimit: null,
+    });
+  return { store, providerId, a: idOf("a"), b: idOf("b"), consume };
+}
+
+test("tryConsume enforces the provider quota with reservations", () => {
+  const { consume, a, b } = setupQuota();
+  assert.deepEqual(consume(b, 6), { ok: true });
+  assert.deepEqual(consume(b, 1), { ok: false, reason: "provider-daily-limit" });
+  assert.deepEqual(consume(a, 4), { ok: true }); // inside its reservation
+  assert.deepEqual(consume(a, 1), { ok: false, reason: "provider-daily-limit" });
+});
+
+test("tryConsume enforces the client daily limit", () => {
+  const { store, providerId, b } = setupQuota();
+  const request = {
+    day: "2026-12-12",
+    clientId: b,
+    providerId,
+    clientDailyLimit: 2,
+    providerDailyLimit: null,
+    providerMonthlyLimit: null,
+  };
+  assert.deepEqual(store.tryConsume({ ...request, count: 2 }), { ok: true });
+  assert.deepEqual(store.tryConsume({ ...request, count: 1 }), {
+    ok: false,
+    reason: "client-daily-limit",
+  });
+});
+
+test("every day has its own counters", () => {
+  const { consume, b } = setupQuota();
+  assert.deepEqual(consume(b, 6, "2026-12-12"), { ok: true });
+  assert.deepEqual(consume(b, 6, "2026-12-13"), { ok: true });
+});
+
+test("release gives deliveries back", () => {
+  const { store, providerId, consume, b } = setupQuota();
+  assert.deepEqual(consume(b, 6), { ok: true });
+  store.release("2026-12-12", b, providerId, 6);
+  assert.deepEqual(consume(b, 6), { ok: true });
+});
+
+test("usage of a deleted client still counts for the day", () => {
+  const { store, consume, a, b } = setupQuota();
+  consume(b, 6);
+  store.removeClient("b");
+  assert.deepEqual(consume(a, 5), { ok: false, reason: "provider-daily-limit" });
+  assert.deepEqual(consume(a, 4), { ok: true });
+});
+
+test("pruneUsage keeps only the latest days", () => {
+  const { store, consume, b } = setupQuota();
+  consume(b, 1, "2026-12-10");
+  consume(b, 1, "2026-12-11");
+  consume(b, 1, "2026-12-12");
+  store.pruneUsage(2);
+  assert.equal(store.usageForDay("2026-12-10").length, 0);
+  assert.equal(store.usageForDay("2026-12-11").length, 1);
+  assert.equal(store.usageForDay("2026-12-12").length, 1);
+});
+
+test("tryConsume enforces the provider monthly cap across days", () => {
+  const { store, providerId, b } = setupQuota();
+  const consume = (day: string, count: number) =>
+    store.tryConsume({
+      day,
+      clientId: b,
+      providerId,
+      count,
+      clientDailyLimit: null,
+      providerDailyLimit: null,
+      providerMonthlyLimit: 10,
+    });
+  assert.deepEqual(consume("2026-12-01", 6), { ok: true });
+  assert.deepEqual(consume("2026-12-15", 4), { ok: true });
+  assert.deepEqual(consume("2026-12-16", 1), { ok: false, reason: "provider-monthly-limit" });
+  assert.deepEqual(consume("2027-01-01", 10), { ok: true }); // a new month starts at zero
 });

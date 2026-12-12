@@ -13,6 +13,7 @@ function provider(id: number, name: string, domains: string[]): Provider {
     username: "u",
     secret: "s",
     dailyLimit: null,
+    monthlyLimit: null,
     domains,
   };
 }

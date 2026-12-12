@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { openDatabase } from "./db.ts";
+import { checkQuota, type QuotaDecision } from "./limits.ts";
 
 export type TlsMode = "starttls" | "implicit";
 
@@ -12,6 +13,7 @@ export interface Provider {
   username: string;
   secret: string;
   dailyLimit: number | null; // null = no cap known
+  monthlyLimit: number | null;
   domains: string[];
 }
 
@@ -50,6 +52,7 @@ export interface NewProvider {
   username: string;
   secret: string;
   dailyLimit: number | null;
+  monthlyLimit: number | null;
   domains: string[];
 }
 
@@ -60,6 +63,7 @@ export interface ProviderPatch {
   username?: string;
   secret?: string;
   dailyLimit?: number | null;
+  monthlyLimit?: number | null;
   addDomains?: string[];
   removeDomains?: string[];
 }
@@ -88,6 +92,22 @@ export interface AuditEntry {
   action: string;
   subject: string;
   details: string | null;
+}
+
+export interface ConsumeRequest {
+  day: string;
+  clientId: number;
+  providerId: number;
+  count: number;
+  clientDailyLimit: number | null;
+  providerDailyLimit: number | null;
+  providerMonthlyLimit: number | null;
+}
+
+export interface UsageRow {
+  clientId: number;
+  providerId: number;
+  deliveries: number;
 }
 
 // Errors meant to be shown to the person using the CLI.
@@ -218,6 +238,7 @@ export class Store {
             username: text(row, "username"),
             secret: text(row, "secret"),
             dailyLimit: intOrNull(row, "daily_limit"),
+            monthlyLimit: intOrNull(row, "monthly_limit"),
             domains: domains.get(id) ?? [],
           };
         });
@@ -268,6 +289,92 @@ export class Store {
     this.#db.prepare("UPDATE clients SET last_used_at = ? WHERE id = ?").run(now(), id);
   }
 
+  // Checks the daily limits and, if they allow it, counts `count` deliveries,
+  // all in one transaction. Call release() if the delivery then fails upstream.
+  tryConsume(request: ConsumeRequest): QuotaDecision {
+    const { day, clientId, providerId, count } = request;
+    return this.#tx("BEGIN IMMEDIATE", () => {
+      const db = this.#db;
+      const totalRow = db
+        .prepare(
+          "SELECT COALESCE(SUM(deliveries), 0) AS total FROM usage_daily WHERE day = ? AND client_id = ?",
+        )
+        .get(day, clientId);
+      const monthRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(deliveries), 0) AS total FROM usage_daily
+        WHERE provider_id = ? AND substr(day, 1, 7) = ?`,
+        )
+        .get(providerId, day.slice(0, 7));
+
+      const usedByClient = new Map<number, number>();
+      const usedRows = db
+        .prepare("SELECT client_id, deliveries FROM usage_daily WHERE day = ? AND provider_id = ?")
+        .all(day, providerId);
+      for (const row of usedRows) usedByClient.set(int(row, "client_id"), int(row, "deliveries"));
+
+      const reservedByClient = new Map<number, number>();
+      const reservedRows = db
+        .prepare("SELECT client_id, amount FROM client_reservations WHERE provider_id = ?")
+        .all(providerId);
+      for (const row of reservedRows)
+        reservedByClient.set(int(row, "client_id"), int(row, "amount"));
+
+      const decision = checkQuota({
+        clientId,
+        count,
+        clientDailyLimit: request.clientDailyLimit,
+        clientUsedToday: totalRow === undefined ? 0 : int(totalRow, "total"),
+        providerDailyLimit: request.providerDailyLimit,
+        providerMonthlyLimit: request.providerMonthlyLimit,
+        providerUsedThisMonth: monthRow === undefined ? 0 : int(monthRow, "total"),
+        usedByClient,
+        reservedByClient,
+      });
+      if (decision.ok) {
+        db.prepare(
+          `INSERT INTO usage_daily (day, client_id, provider_id, deliveries)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT (day, client_id, provider_id)
+           DO UPDATE SET deliveries = deliveries + excluded.deliveries`,
+        ).run(day, clientId, providerId, count);
+      }
+      return decision;
+    });
+  }
+
+  // Takes back deliveries that were counted but never reached the provider.
+  release(day: string, clientId: number, providerId: number, count: number): void {
+    this.#db
+      .prepare(
+        `UPDATE usage_daily SET deliveries = MAX(0, deliveries - ?)
+         WHERE day = ? AND client_id = ? AND provider_id = ?`,
+      )
+      .run(count, day, clientId, providerId);
+  }
+
+  usageForDay(day: string): UsageRow[] {
+    return this.#db
+      .prepare("SELECT client_id, provider_id, deliveries FROM usage_daily WHERE day = ?")
+      .all(day)
+      .map((row) => ({
+        clientId: int(row, "client_id"),
+        providerId: int(row, "provider_id"),
+        deliveries: int(row, "deliveries"),
+      }));
+  }
+
+  // Keeps only the most recent `keepDays` days that have any usage. The default
+  // covers the whole current month, which the monthly cap needs.
+  pruneUsage(keepDays = 62): void {
+    this.#db
+      .prepare(
+        `DELETE FROM usage_daily WHERE day NOT IN
+           (SELECT DISTINCT day FROM usage_daily ORDER BY day DESC LIMIT ?)`,
+      )
+      .run(keepDays);
+  }
+
   addProvider(input: NewProvider): void {
     this.#tx("BEGIN IMMEDIATE", () => {
       if (this.#findId("providers", input.name) !== undefined) {
@@ -276,8 +383,8 @@ export class Store {
       const result = this.#db
         .prepare(
           `INSERT INTO providers
-             (name, host, port, tls_mode, username, secret, daily_limit, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          (name, host, port, tls_mode, username, secret, daily_limit, monthly_limit, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.name,
@@ -287,6 +394,7 @@ export class Store {
           input.username,
           input.secret,
           input.dailyLimit,
+          input.monthlyLimit,
           now(),
         );
       this.#addDomains(Number(result.lastInsertRowid), input.domains);
@@ -304,6 +412,7 @@ export class Store {
         username: patch.username,
         secret: patch.secret,
         daily_limit: patch.dailyLimit,
+        monthly_limit: patch.monthlyLimit,
       });
       for (const pattern of patch.removeDomains ?? []) {
         this.#db
