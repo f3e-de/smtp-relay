@@ -1,8 +1,7 @@
 import { createHash, randomInt, timingSafeEqual } from "node:crypto";
 
 // 51 characters, no look-alikes (0 = 1 I l) and no thin letters (i j o r t f).
-export const SECRET_ALPHABET =
-  "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdeghkmnpqsuvwxyz";
+export const SECRET_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdeghkmnpqsuvwxyz";
 export const SECRET_LENGTH = 24; // about 136 bits of entropy
 
 export function generateSecret(): string {
